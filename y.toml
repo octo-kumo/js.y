@@ -1,0 +1,10 @@
+[package]
+name = "yjs"
+src = ["src"]
+gc = "never"
+harden = "strict,-mdwe,-no-raw"
+
+[bin]
+yjs = "src/main.y"
+yjs-test = "tests/phase1_test.y"
+yjs-modern-test = "tests/modern_test.y"
