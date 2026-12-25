@@ -4731,6 +4731,42 @@ def vm_special_native(iso: isolate.Isolate, id: long, callee: long, this_val: lo
             }
         }
     }
+    if id == native_ids.N_ARR_TO_SORTED {
+        if !value.js_is_null(this_val) && !value.js_is_undef(this_val) {
+            let cb = isolate.arr_len(iso, args) > 0 ? isolate.arr_get(iso, args, 0) : value.js_undef();
+            if !value.js_is_undef(cb) {
+                if !value.js_is_handle(cb, value.TAG_CLOSURE) {
+                    raise_error_cstr(iso, 1, "The comparison function must be either a function or undefined");
+                    VM_SPECIAL_RESULT = value.js_undef();
+                    VM_SPECIAL_HANDLED = true;
+                    return true
+                }
+                let is_arr_t = value.js_is_handle(this_val, value.TAG_ARR);
+                let src_t = is_arr_t ? this_val : vm_array_like_snapshot(iso, this_val, active_depth);
+                if src_t != 0 && !iso.has_exc {
+                    let n_t = isolate.arr_len(iso, src_t);
+                    let copy = isolate.alloc_arr(iso, n_t > 0 ? n_t : 8);
+                    let mark_c = vm_root_push(iso, copy);
+                    for ci in 0..n_t { let _ = isolate.arr_push(iso, copy, isolate.arr_get(iso, src_t, ci)); }
+                    if !is_arr_t { let _ = isolate.release_arr(iso, src_t); }
+                    VM_SPECIAL_RESULT = vm_array_callback_native(iso, native_ids.N_ARR_SORT, copy, args, active_depth, true);
+                    vm_root_restore(iso, mark_c);
+                    VM_SPECIAL_HANDLED = true;
+                    return true
+                }
+            }
+        }
+    }
+    if id == native_ids.N_ITER_FROM || id == native_ids.N_ITER_NEXT_HELPER
+        || id == native_ids.N_ITER_MAP || id == native_ids.N_ITER_FILTER
+        || id == native_ids.N_ITER_TAKE || id == native_ids.N_ITER_DROP
+        || id == native_ids.N_ITER_TO_ARRAY || id == native_ids.N_ITER_FOR_EACH
+        || id == native_ids.N_ITER_REDUCE || id == native_ids.N_ITER_SOME
+        || id == native_ids.N_ITER_EVERY || id == native_ids.N_ITER_FIND {
+        VM_SPECIAL_RESULT = vm_iter_helper_dispatch(iso, id, this_val, args, active_depth);
+        VM_SPECIAL_HANDLED = true;
+        return true
+    }
     if id == native_ids.N_ARR_MAP || id == native_ids.N_ARR_FILTER || id == native_ids.N_ARR_FOR_EACH
         || id == native_ids.N_ARR_SOME || id == native_ids.N_ARR_EVERY || id == native_ids.N_ARR_FIND
         || id == native_ids.N_ARR_FIND_INDEX || id == native_ids.N_ARR_FIND_LAST || id == native_ids.N_ARR_FIND_LAST_INDEX
@@ -4876,6 +4912,274 @@ def vm_special_native(iso: isolate.Isolate, id: long, callee: long, this_val: lo
         }
     }
     false
+}
+
+
+def vm_iter_make_helper(iso: isolate.Isolate, kind: long, inner: long, fn_or_lim: long, counter: long) noalloc -> long {
+    let proto = isolate.intr_get(iso, 120);
+    let obj = isolate.alloc_obj_proto(iso, proto != 0 ? proto : isolate.intr_get(iso, isolate.INTR_OBJ_PROTO), isolate.CLS_ORDINARY);
+    if obj == 0 { return 0 }
+    let st = isolate.alloc_arr(iso, 5);
+    let _ = isolate.arr_push(iso, st, value.js_int(kind));
+    let _ = isolate.arr_push(iso, st, inner);
+    let _ = isolate.arr_push(iso, st, fn_or_lim);
+    let _ = isolate.arr_push(iso, st, value.js_int(counter));
+    let _ = isolate.arr_push(iso, st, value.js_int(0));
+    isolate.obj_internal_set(iso, obj, st);
+    let _ = isolate.release_arr(iso, st);
+    obj
+}
+
+def vm_iter_step_any(iso: isolate.Isolate, it: long, active_depth: long) noalloc -> long {
+    if value.js_is_handle(it, value.TAG_OBJ) {
+        let st = isolate.obj_internal_get(iso, it);
+        if value.js_is_handle(st, value.TAG_ARR) && isolate.arr_len(iso, st) == 5 {
+            let kind = value.js_as_int(isolate.arr_get(iso, st, 0));
+            if kind >= 100 && kind <= 105 {
+                return vm_iter_helper_next(iso, it, active_depth)
+            }
+        }
+    }
+    let next_fn = vm_get_prop(iso, it, isolate.intern_atom_str(iso, "next"), active_depth);
+    if iso.has_exc { return 0 }
+    if !value.js_is_handle(next_fn, value.TAG_CLOSURE) {
+        raise_error_cstr(iso, 1, "Iterator next is not callable");
+        return 0
+    }
+    let empty = isolate.alloc_arr(iso, 8);
+    let res = invoke_closure(iso, next_fn, it, empty, active_depth);
+    let _ = isolate.release_arr(iso, empty);
+    res
+}
+
+def vm_iter_helper_next(iso: isolate.Isolate, self_obj: long, active_depth: long) noalloc -> long {
+    if !value.js_is_handle(self_obj, value.TAG_OBJ) {
+        raise_error_cstr(iso, 1, "Iterator helper requires an object");
+        return value.js_undef()
+    }
+    let st = isolate.obj_internal_get(iso, self_obj);
+    if !value.js_is_handle(st, value.TAG_ARR) || isolate.arr_len(iso, st) < 5 {
+        return make_iter_result(iso, value.js_undef(), true)
+    }
+    if value.js_as_int(isolate.arr_get(iso, st, 4)) != 0 {
+        return make_iter_result(iso, value.js_undef(), true)
+    }
+    let kind = value.js_as_int(isolate.arr_get(iso, st, 0));
+    let inner = isolate.arr_get(iso, st, 1);
+    let fn_v = isolate.arr_get(iso, st, 2);
+    let cnt = value.js_as_int(isolate.arr_get(iso, st, 3));
+
+    if kind == 100 {
+        if value.js_is_handle(inner, value.TAG_ARR) {
+            let n = isolate.arr_len(iso, inner);
+            if cnt >= n {
+                let _ = isolate.arr_set(iso, st, 4, value.js_int(1));
+                return make_iter_result(iso, value.js_undef(), true)
+            }
+            let _ = isolate.arr_set(iso, st, 3, value.js_int(cnt + 1));
+            return make_iter_result(iso, isolate.arr_get(iso, inner, cnt), false)
+        }
+        if value.js_is_handle(inner, value.TAG_STR) {
+            let n = isolate.str_u16_len(iso, inner);
+            if cnt >= n {
+                let _ = isolate.arr_set(iso, st, 4, value.js_int(1));
+                return make_iter_result(iso, value.js_undef(), true)
+            }
+            let _ = isolate.arr_set(iso, st, 3, value.js_int(cnt + 1));
+            let ch = char_unit_string(iso, isolate.str_char_code_at(iso, inner, cnt));
+            let r = make_iter_result(iso, ch, false);
+            let _ = isolate.release_str(iso, ch);
+            return r
+        }
+        let r = vm_iter_step_any(iso, inner, active_depth);
+        if iso.has_exc || !value.js_is_handle(r, value.TAG_OBJ) { return r }
+        let d = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "done"), active_depth);
+        if ops.to_boolean(iso, d) { let _ = isolate.arr_set(iso, st, 4, value.js_int(1)); }
+        return r
+    }
+    if kind == 101 {
+        let r = vm_iter_step_any(iso, inner, active_depth);
+        if iso.has_exc { return value.js_undef() }
+        let d = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "done"), active_depth);
+        if iso.has_exc || ops.to_boolean(iso, d) {
+            let _ = isolate.arr_set(iso, st, 4, value.js_int(1));
+            return make_iter_result(iso, value.js_undef(), true)
+        }
+        let v = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "value"), active_depth);
+        let _ = isolate.arr_set(iso, st, 3, value.js_int(cnt + 1));
+        let mv = invoke_closure(iso, fn_v, value.js_undef(), alloc_cb_args2(iso, v, value.js_from_int(cnt)), active_depth);
+        if iso.has_exc { return value.js_undef() }
+        return make_iter_result(iso, mv, false)
+    }
+    if kind == 102 {
+        let guard = 0;
+        while guard < 1000000 {
+            guard++;
+            let r = vm_iter_step_any(iso, inner, active_depth);
+            if iso.has_exc { return value.js_undef() }
+            let d = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "done"), active_depth);
+            if iso.has_exc || ops.to_boolean(iso, d) {
+                let _ = isolate.arr_set(iso, st, 4, value.js_int(1));
+                return make_iter_result(iso, value.js_undef(), true)
+            }
+            let v = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "value"), active_depth);
+            let cur_i = cnt;
+            cnt++;
+            let _ = isolate.arr_set(iso, st, 3, value.js_int(cnt));
+            let keep = invoke_closure(iso, fn_v, value.js_undef(), alloc_cb_args2(iso, v, value.js_from_int(cur_i)), active_depth);
+            if iso.has_exc { return value.js_undef() }
+            if ops.to_boolean(iso, keep) {
+                return make_iter_result(iso, v, false)
+            }
+        }
+        return make_iter_result(iso, value.js_undef(), true)
+    }
+    if kind == 103 {
+        let lim = value.js_as_int(fn_v);
+        if cnt >= lim {
+            let _ = isolate.arr_set(iso, st, 4, value.js_int(1));
+            return make_iter_result(iso, value.js_undef(), true)
+        }
+        let r = vm_iter_step_any(iso, inner, active_depth);
+        if iso.has_exc { return value.js_undef() }
+        let d = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "done"), active_depth);
+        if iso.has_exc || ops.to_boolean(iso, d) {
+            let _ = isolate.arr_set(iso, st, 4, value.js_int(1));
+            return make_iter_result(iso, value.js_undef(), true)
+        }
+        let v = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "value"), active_depth);
+        let _ = isolate.arr_set(iso, st, 3, value.js_int(cnt + 1));
+        return make_iter_result(iso, v, false)
+    }
+    if kind == 104 {
+        let lim = value.js_as_int(fn_v);
+        while cnt < lim {
+            let r = vm_iter_step_any(iso, inner, active_depth);
+            if iso.has_exc { return value.js_undef() }
+            let d = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "done"), active_depth);
+            if iso.has_exc || ops.to_boolean(iso, d) {
+                let _ = isolate.arr_set(iso, st, 4, value.js_int(1));
+                return make_iter_result(iso, value.js_undef(), true)
+            }
+            cnt++;
+            let _ = isolate.arr_set(iso, st, 3, value.js_int(cnt));
+        }
+        let r = vm_iter_step_any(iso, inner, active_depth);
+        if iso.has_exc { return value.js_undef() }
+        let d = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "done"), active_depth);
+        if iso.has_exc || ops.to_boolean(iso, d) {
+            let _ = isolate.arr_set(iso, st, 4, value.js_int(1));
+            return make_iter_result(iso, value.js_undef(), true)
+        }
+        let v = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "value"), active_depth);
+        return make_iter_result(iso, v, false)
+    }
+    make_iter_result(iso, value.js_undef(), true)
+}
+
+def vm_iter_helper_dispatch(iso: isolate.Isolate, id: long, this_val: long, args: long, active_depth: long) noalloc -> long {
+    if id == native_ids.N_ITER_FROM {
+        let src = vm_arg(iso, args, 0);
+        if value.js_is_handle(src, value.TAG_ARR) || value.js_is_handle(src, value.TAG_STR) {
+            return vm_iter_make_helper(iso, 100, src, value.js_undef(), 0)
+        }
+        if value.js_is_handle(src, value.TAG_OBJ) {
+            let it = vm_get_iterator(iso, src, active_depth);
+            if iso.has_exc { return value.js_undef() }
+            let target = it != 0 ? it : src;
+            let iproto = isolate.intr_get(iso, 120);
+            if value.js_is_handle(target, value.TAG_OBJ) && isolate.obj_proto(iso, target) == iproto {
+                return target
+            }
+            return vm_iter_make_helper(iso, 100, target, value.js_undef(), 0)
+        }
+        raise_error_cstr(iso, 1, "Iterator.from requires an iterable or iterator object");
+        return value.js_undef()
+    }
+    if id == native_ids.N_ITER_NEXT_HELPER {
+        return vm_iter_helper_next(iso, this_val, active_depth)
+    }
+    if id == native_ids.N_ITER_MAP {
+        let cb = vm_arg(iso, args, 0);
+        if !value.js_is_handle(cb, value.TAG_CLOSURE) { raise_error_cstr(iso, 1, "Iterator.prototype.map requires a function"); return value.js_undef() }
+        return vm_iter_make_helper(iso, 101, this_val, cb, 0)
+    }
+    if id == native_ids.N_ITER_FILTER {
+        let cb = vm_arg(iso, args, 0);
+        if !value.js_is_handle(cb, value.TAG_CLOSURE) { raise_error_cstr(iso, 1, "Iterator.prototype.filter requires a function"); return value.js_undef() }
+        return vm_iter_make_helper(iso, 102, this_val, cb, 0)
+    }
+    if id == native_ids.N_ITER_TAKE || id == native_ids.N_ITER_DROP {
+        let lv = value.js_to_f64(ops.to_number(iso, vm_arg(iso, args, 0)));
+        if iso.has_exc { return value.js_undef() }
+        if math.is_nan(lv) || lv < 0.0 { raise_error_cstr(iso, 2, "Iterator limit must be non-negative"); return value.js_undef() }
+        let lim = lv as long;
+        return vm_iter_make_helper(iso, id == native_ids.N_ITER_TAKE ? 103 : 104, this_val, value.js_int(lim), 0)
+    }
+    if id == native_ids.N_ITER_TO_ARRAY {
+        let out = isolate.alloc_arr(iso, 8);
+        let mark = vm_root_push(iso, out);
+        let guard = 0;
+        while guard < 1000000 {
+            guard++;
+            let r = vm_iter_step_any(iso, this_val, active_depth);
+            if iso.has_exc { vm_root_restore(iso, mark); return out }
+            let d = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "done"), active_depth);
+            if iso.has_exc || ops.to_boolean(iso, d) { break }
+            let v = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "value"), active_depth);
+            if iso.has_exc { break }
+            let _ = isolate.arr_push(iso, out, v);
+        }
+        vm_root_restore(iso, mark);
+        return out
+    }
+    if id == native_ids.N_ITER_FOR_EACH || id == native_ids.N_ITER_SOME || id == native_ids.N_ITER_EVERY || id == native_ids.N_ITER_FIND {
+        let cb = vm_arg(iso, args, 0);
+        if !value.js_is_handle(cb, value.TAG_CLOSURE) { raise_error_cstr(iso, 1, "Iterator helper requires a function"); return value.js_undef() }
+        let idx = 0;
+        while idx < 1000000 {
+            let r = vm_iter_step_any(iso, this_val, active_depth);
+            if iso.has_exc { return value.js_undef() }
+            let d = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "done"), active_depth);
+            if iso.has_exc || ops.to_boolean(iso, d) { break }
+            let v = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "value"), active_depth);
+            let res = invoke_closure(iso, cb, value.js_undef(), alloc_cb_args2(iso, v, value.js_from_int(idx)), active_depth);
+            if iso.has_exc { return value.js_undef() }
+            let truthy = ops.to_boolean(iso, res);
+            if id == native_ids.N_ITER_SOME && truthy { return value.js_bool(true) }
+            if id == native_ids.N_ITER_EVERY && !truthy { return value.js_bool(false) }
+            if id == native_ids.N_ITER_FIND && truthy { return v }
+            idx++;
+        }
+        if id == native_ids.N_ITER_SOME { return value.js_bool(false) }
+        if id == native_ids.N_ITER_EVERY { return value.js_bool(true) }
+        return value.js_undef()
+    }
+    if id == native_ids.N_ITER_REDUCE {
+        let cb = vm_arg(iso, args, 0);
+        if !value.js_is_handle(cb, value.TAG_CLOSURE) { raise_error_cstr(iso, 1, "Iterator.prototype.reduce requires a function"); return value.js_undef() }
+        let has_acc = isolate.arr_len(iso, args) >= 2;
+        let acc = has_acc ? isolate.arr_get(iso, args, 1) : value.js_undef();
+        let idx = 0;
+        while idx < 1000000 {
+            let r = vm_iter_step_any(iso, this_val, active_depth);
+            if iso.has_exc { return value.js_undef() }
+            let d = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "done"), active_depth);
+            if iso.has_exc || ops.to_boolean(iso, d) { break }
+            let v = vm_get_prop(iso, r, isolate.intern_atom_str(iso, "value"), active_depth);
+            if !has_acc {
+                acc = v;
+                has_acc = true;
+            } else {
+                acc = invoke_closure(iso, cb, value.js_undef(), alloc_cb_args3(iso, acc, v, value.js_from_int(idx)), active_depth);
+                if iso.has_exc { return value.js_undef() }
+            }
+            idx++;
+        }
+        if !has_acc { raise_error_cstr(iso, 1, "Reduce of empty iterator with no initial value"); return value.js_undef() }
+        return acc
+    }
+    value.js_undef()
 }
 
 def vm_get_iterator(iso: isolate.Isolate, src: long, active_depth: long) noalloc -> long {
@@ -7060,7 +7364,7 @@ def run_from(iso: isolate.Isolate, start_pc: long, start_env: long) noalloc -> l
                     iso.last_status = isolate.STATUS_OK;
                     return isolate.STATUS_OK
                 }
-                if start_env != 0 && !keep_start_env && cur_env != 0 {
+                if start_env != 0 && !keep_start_env && cur_env != 0 && cur_env != start_env {
                     let _ = isolate.release_env(iso, cur_env);
                 }
                 if op == compiler.OP_RET {

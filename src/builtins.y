@@ -50,6 +50,7 @@ const RX_LOOKB_START = 14;
 const RX_LOOKB_END = 15;
 const RX_BACKREF = 13;
 // flag bits
+const RXF_D = 1;
 const RXF_G = 2;
 const RXF_I = 4;
 const RXF_M = 8;
@@ -4930,7 +4931,7 @@ def str_split_impl(iso: isolate.Isolate, this_val: long, args: long) noalloc -> 
     while pos <= len {
         if isolate.arr_len(iso, out) >= limit { break; }
         let found = str_find_u16(iso, sh, sep, pos);
-        if found < 0 || isolate.arr_len(iso, out) + 1 >= limit {
+        if found < 0 {
             let rest = str_slice_u16(iso, sh, pos, len);
             let _ = isolate.arr_push(iso, out, rest);
             break
@@ -11220,6 +11221,13 @@ def rx_emit_escape_class(iso: isolate.Isolate, c: long, negated: bool) noalloc -
     let _ = rx_emit(iso, RX_CLASS, cidx, 0, 0);
 }
 
+def rx_prop_eq(iso: isolate.Isolate, h: long, s: str) noalloc -> bool {
+    let sh = sval(iso, s);
+    let ok = isolate.str_eq(iso, h, sh);
+    let _ = isolate.release_str(iso, sh);
+    ok
+}
+
 def rx_parse_atom(iso: isolate.Isolate) noalloc -> void {
     if RX_ERR || RX_POS >= RX_PLEN { return }
     let c = isolate.str_char_code_at(iso, RX_PAT, RX_POS);
@@ -11353,7 +11361,64 @@ def rx_parse_atom(iso: isolate.Isolate) noalloc -> void {
             return
         }
         if e == 98 { RX_POS++; let _ = rx_emit(iso, RX_WB, 0, 0, 0); return }
-        if e == 66 { RX_POS++; let cls = isolate.alloc_arr(iso, 8); let _ = isolate.arr_push(iso, cls, value.js_int(0)); let _ = isolate.arr_push(iso, cls, value.js_int(-2)); let _ = isolate.arr_push(iso, cls, value.js_int(-2)); let _ = isolate.arr_push(iso, RX_CLASSES, cls); let _ = rx_emit(iso, RX_CLASS, isolate.arr_len(iso, RX_CLASSES) - 1, 0, 0); return }
+        if e == 66 { RX_POS++; let _ = rx_emit(iso, RX_WB, 1, 0, 0); return }
+        if (e == 112 || e == 80) && RX_POS + 1 < RX_PLEN && isolate.str_char_code_at(iso, RX_PAT, RX_POS + 1) == 123 {
+            let neg_p = e == 80;
+            RX_POS += 2;
+            let pstart = RX_POS;
+            while RX_POS < RX_PLEN && isolate.str_char_code_at(iso, RX_PAT, RX_POS) != 125 { RX_POS++; }
+            if RX_POS >= RX_PLEN { RX_ERR = true; return }
+            let pend = RX_POS;
+            RX_POS++;
+            let pname = str_slice_u16(iso, RX_PAT, pstart, pend);
+            let cls = isolate.alloc_arr(iso, 16);
+            let _ = isolate.arr_push(iso, cls, value.js_int(neg_p ? 1 : 0));
+            if rx_prop_eq(iso, pname, "Lu") || rx_prop_eq(iso, pname, "Uppercase_Letter") || rx_prop_eq(iso, pname, "Uppercase") {
+                rx_add_class_range(iso, cls, 65, 90);
+                rx_add_class_range(iso, cls, 0x00c0, 0x00d6);
+                rx_add_class_range(iso, cls, 0x00d8, 0x00de);
+                rx_add_class_range(iso, cls, 0x0391, 0x03a9);
+                rx_add_class_range(iso, cls, 0x0410, 0x042f);
+            } else if rx_prop_eq(iso, pname, "Ll") || rx_prop_eq(iso, pname, "Lowercase_Letter") || rx_prop_eq(iso, pname, "Lowercase") {
+                rx_add_class_range(iso, cls, 97, 122);
+                rx_add_class_range(iso, cls, 0x00df, 0x00f6);
+                rx_add_class_range(iso, cls, 0x00f8, 0x00ff);
+                rx_add_class_range(iso, cls, 0x03b1, 0x03c9);
+                rx_add_class_range(iso, cls, 0x0430, 0x044f);
+            } else if rx_prop_eq(iso, pname, "L") || rx_prop_eq(iso, pname, "Letter") || rx_prop_eq(iso, pname, "Alphabetic") {
+                rx_add_class_range(iso, cls, 65, 90);
+                rx_add_class_range(iso, cls, 97, 122);
+                rx_add_class_range(iso, cls, 0x00c0, 0x00d6);
+                rx_add_class_range(iso, cls, 0x00d8, 0x00f6);
+                rx_add_class_range(iso, cls, 0x00f8, 0x00ff);
+                rx_add_class_range(iso, cls, 0x0391, 0x03c9);
+                rx_add_class_range(iso, cls, 0x0410, 0x044f);
+            } else if rx_prop_eq(iso, pname, "Nd") || rx_prop_eq(iso, pname, "Decimal_Number") || rx_prop_eq(iso, pname, "N") || rx_prop_eq(iso, pname, "Number") {
+                rx_add_class_range(iso, cls, 48, 57);
+            } else if rx_prop_eq(iso, pname, "ASCII") {
+                rx_add_class_range(iso, cls, 0, 127);
+            } else if rx_prop_eq(iso, pname, "ASCII_Hex_Digit") || rx_prop_eq(iso, pname, "Hex_Digit") {
+                rx_add_class_range(iso, cls, 48, 57);
+                rx_add_class_range(iso, cls, 65, 70);
+                rx_add_class_range(iso, cls, 97, 102);
+            } else if rx_prop_eq(iso, pname, "White_Space") || rx_prop_eq(iso, pname, "space") {
+                rx_add_class_range(iso, cls, 9, 13);
+                rx_add_class_range(iso, cls, 32, 32);
+                rx_add_class_range(iso, cls, 160, 160);
+                rx_add_class_range(iso, cls, 0x2028, 0x2029);
+                rx_add_class_range(iso, cls, 0xfeff, 0xfeff);
+            } else {
+                let _ = isolate.release_str(iso, pname);
+                let _ = isolate.release_arr(iso, cls);
+                RX_ERR = true;
+                return
+            }
+            let _ = isolate.release_str(iso, pname);
+            let cidx = isolate.arr_len(iso, RX_CLASSES);
+            let _ = isolate.arr_push(iso, RX_CLASSES, cls);
+            let _ = rx_emit(iso, RX_CLASS, cidx, 0, 0);
+            return
+        }
         if e >= 49 && e <= 57 {
             RX_POS++;
             let _ = rx_emit(iso, RX_BACKREF, e - 48, 0, 0);
@@ -11466,7 +11531,7 @@ def rx_parse_flags(flags_h: long, iso: isolate.Isolate) noalloc -> long {
     let n = isolate.str_u16_len(iso, flags_h);
     for i in 0..n {
         let c = isolate.str_char_code_at(iso, flags_h, i);
-        if c == 100 { let _ = c; }
+        if c == 100 { f = f | RXF_D; }
         else if c == 103 { f = f | RXF_G; }
         else if c == 105 { f = f | RXF_I; }
         else if c == 109 { f = f | RXF_M; }
@@ -11569,7 +11634,8 @@ def rx_run(iso: isolate.Isolate, pc: long, ii: long, depth: long) noalloc -> boo
                 let nc0 = isolate.str_char_code_at(iso, RX_IN_CUR, ii);
                 next_w = (nc0 >= 48 && nc0 <= 57) || (nc0 >= 65 && nc0 <= 90) || (nc0 >= 97 && nc0 <= 122) || nc0 == 95;
             }
-            if prev_w != next_w { pc++; continue }
+            let neg_wb = rx_i4a(iso, RX_PROG_CUR, pc) != 0;
+            if (prev_w != next_w) != neg_wb { pc++; continue }
             return false
         }
         if op == RX_LOOK_END {
@@ -11757,6 +11823,47 @@ def regexp_exec_impl(iso: isolate.Isolate, re: long, input: long, update_last: b
                         let _ = isolate.obj_set_prop(iso, groups, ops.op_key(iso, gname), gv);
                     }
                     let _ = isolate.obj_set_prop(iso, exp, isolate.intern_atom_str(iso, "groups"), groups);
+                }
+                if (flags & RXF_D) != 0 {
+                    let ind = isolate.alloc_arr(iso, nglob);
+                    let p0_arr = isolate.alloc_arr(iso, 2);
+                    let _ = isolate.arr_push(iso, p0_arr, value.js_from_int(p0));
+                    let _ = isolate.arr_push(iso, p0_arr, value.js_from_int(end));
+                    let _ = isolate.arr_push(iso, ind, p0_arr);
+                    let _ = isolate.release_arr(iso, p0_arr);
+                    for g in 1..nglob {
+                        let gs = RX_CAPS[g * 2];
+                        let ge = RX_CAPS[g * 2 + 1];
+                        if gs < 0 || ge < 0 {
+                            let _ = isolate.arr_push(iso, ind, value.js_undef());
+                        } else {
+                            let pair = isolate.alloc_arr(iso, 2);
+                            let _ = isolate.arr_push(iso, pair, value.js_from_int(gs));
+                            let _ = isolate.arr_push(iso, pair, value.js_from_int(ge));
+                            let _ = isolate.arr_push(iso, ind, pair);
+                            let _ = isolate.release_arr(iso, pair);
+                        }
+                    }
+                    let iexp = isolate.arr_expando(iso, ind, true);
+                    if iexp != 0 {
+                        if value.js_is_handle(names, value.TAG_ARR) && isolate.arr_len(iso, names) > 0 {
+                            let igroups = isolate.alloc_obj_proto(iso, value.js_null(), isolate.CLS_ORDINARY);
+                            let nn = isolate.arr_len(iso, names);
+                            for ni in 0..nn {
+                                let np = isolate.arr_get(iso, names, ni);
+                                let gid = value.js_as_int(isolate.arr_get(iso, np, 0));
+                                let gname = isolate.arr_get(iso, np, 1);
+                                let gv = gid < nglob ? isolate.arr_get(iso, ind, gid) : value.js_undef();
+                                let _ = isolate.obj_set_prop(iso, igroups, ops.op_key(iso, gname), gv);
+                            }
+                            let _ = isolate.obj_set_prop(iso, iexp, isolate.intern_atom_str(iso, "groups"), igroups);
+                            let _ = isolate.release_obj(iso, igroups);
+                        } else {
+                            let _ = isolate.obj_set_prop(iso, iexp, isolate.intern_atom_str(iso, "groups"), value.js_undef());
+                        }
+                    }
+                    let _ = isolate.obj_set_prop(iso, exp, isolate.intern_atom_str(iso, "indices"), ind);
+                    let _ = isolate.release_arr(iso, ind);
                 }
             }
             if update_last && (global || sticky) {
@@ -12503,6 +12610,25 @@ def init_realm_builtins(iso: isolate.Isolate) noalloc -> void {
     def_method(iso, stream_proto, "getReader", native_ids.N_STREAM_GET_READER);
     def_method(iso, reader_proto, "read", native_ids.N_READER_READ);
     def_method(iso, reader_proto, "releaseLock", native_ids.N_READER_RELEASE_LOCK);
+    let iter_h_proto = isolate.alloc_obj_proto(iso, oproto, isolate.CLS_ORDINARY);
+    isolate.intr_set(iso, 120, iter_h_proto);
+    let iter_ctor = def_ctor(iso, g, "Iterator", native_ids.N_ITER_CTOR, iter_h_proto);
+    def_method(iso, iter_ctor, "from", native_ids.N_ITER_FROM);
+    def_method(iso, iter_h_proto, "next", native_ids.N_ITER_NEXT_HELPER);
+    def_method(iso, iter_h_proto, "map", native_ids.N_ITER_MAP);
+    def_method(iso, iter_h_proto, "filter", native_ids.N_ITER_FILTER);
+    def_method(iso, iter_h_proto, "take", native_ids.N_ITER_TAKE);
+    def_method(iso, iter_h_proto, "drop", native_ids.N_ITER_DROP);
+    def_method(iso, iter_h_proto, "toArray", native_ids.N_ITER_TO_ARRAY);
+    def_method(iso, iter_h_proto, "forEach", native_ids.N_ITER_FOR_EACH);
+    def_method(iso, iter_h_proto, "reduce", native_ids.N_ITER_REDUCE);
+    def_method(iso, iter_h_proto, "some", native_ids.N_ITER_SOME);
+    def_method(iso, iter_h_proto, "every", native_ids.N_ITER_EVERY);
+    def_method(iso, iter_h_proto, "find", native_ids.N_ITER_FIND);
+    def_method_symbol(iso, iter_h_proto, isolate.intr_get(iso, isolate.INTR_SYMBOL_ITERATOR), native_ids.N_ITER_SELF);
+    let iter_tag = sval(iso, "Iterator");
+    let _ = isolate.obj_set_prop_attrs(iso, iter_h_proto, ops.op_key(iso, isolate.intr_get(iso, isolate.INTR_SYMBOL_TO_STRING_TAG)), iter_tag, 4, 0, 0);
+    let _ = isolate.release_str(iso, iter_tag);
     def_method(iso, g, "fetch", native_ids.N_FETCH);
     let fsobj = isolate.alloc_obj(iso);
     if fsobj != 0 {
@@ -13118,6 +13244,7 @@ def call_native(iso: isolate.Isolate, id: long, this_val: long, args: long) noal
         return json_parse_string(iso, sh)
     }
     if id == native_ids.N_JSON_STRINGIFY { return json_stringify_full(iso, args) }
+    if id == native_ids.N_ITER_SELF { return this_val }
     if id == native_ids.N_TEXT_ENCODER_CTOR || id == native_ids.N_TEXT_DECODER_CTOR || id == native_ids.N_URL_CTOR || id == native_ids.N_URL_SEARCH_PARAMS_CTOR || id == native_ids.N_HEADERS_CTOR || id == native_ids.N_ABORT_CONTROLLER_CTOR || id == native_ids.N_ABORT_SIGNAL_CTOR {
         raise_builtin(iso, 1, "Constructor requires 'new'");
         return value.js_undef()

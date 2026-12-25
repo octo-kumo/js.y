@@ -5705,6 +5705,7 @@ def parse_class_tail(iso: isolate.Isolate, name_start: long, name_len: long, ln:
     let outer_temp = TEMP_TOP;
     TEMP_TOP = 1;
     scope_push(SK_CLASS);
+    let class_name_slot = has_name ? add_var(iso, name_start, name_len, 1) : -1;
     let proto_slot = add_hidden_var(iso, 3001);
     let ctor_slot = add_hidden_var(iso, 3002);
     let super_slot = add_hidden_var(iso, 3003);
@@ -5787,6 +5788,13 @@ def parse_class_tail(iso: isolate.Isolate, name_start: long, name_len: long, ln:
         emit(iso, OP_MAKE_CLOSURE, cr, 0, 0, fn_id, ln, cl);
         emit(iso, OP_INIT_BIND, cr, 0, ctor_slot, 0, ln, cl);
         emit(iso, OP_RELEASE_REG, 0, cr, 0, 0, ln, cl);
+        TEMP_TOP = 1;
+    }
+    if class_name_slot >= 0 {
+        let cn_r = t_alloc(iso);
+        emit(iso, OP_LOAD_ENV, cn_r, 0, ctor_slot, 0, ln, cl);
+        emit(iso, OP_INIT_BIND, cn_r, 0, class_name_slot, 0, ln, cl);
+        emit(iso, OP_RELEASE_REG, 0, cn_r, 0, 0, ln, cl);
         TEMP_TOP = 1;
     }
     // ctor.prototype = proto ; proto.constructor = ctor (non-enumerable)
